@@ -1,7 +1,12 @@
-use std::ops::{BitOrAssign, RangeBounds, RangeInclusive, SubAssign};
+use std::{
+    ops::{BitOrAssign, RangeBounds, RangeInclusive, SubAssign},
+    sync::OnceLock,
+};
 
 use bytes::Bytes;
-use splinter_rs::{CowSplinter, Cut, PartitionRead, PartitionWrite, Splinter};
+use splinter_rs::{
+    CowSplinter, Cut, Encodable, Optimizable, PartitionRead, PartitionWrite, Splinter,
+};
 
 use crate::core::{PageCount, PageIdx};
 use crate::derive_newtype_proxy;
@@ -135,6 +140,29 @@ impl PageSet {
     }
 }
 
+#[inline]
+fn debug_pageset_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GRAFT_DEBUG_PAGESET").is_some())
+}
+
+#[inline]
+fn pageset_panic_mode_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PAGESET_PANIC")
+            .ok()
+            .is_some_and(|v| v == "1")
+    })
+}
+
+#[inline]
+fn debug_pageset_log(msg: &str) {
+    if debug_pageset_enabled() {
+        eprintln!("[graft-debug-pageset] {msg}");
+    }
+}
+
 impl From<Splinter> for PageSet {
     #[inline]
     fn from(value: Splinter) -> Self {
@@ -154,13 +182,52 @@ derive_newtype_proxy!(
     with proxy type (Bytes) and encoding (bilrost::encoding::General)
     with sample value (PageSet::new(CowSplinter::from_iter(1u32..10)))
     into_proxy(&self) {
-        self.splinter.encode_to_bytes()
+        if pageset_panic_mode_enabled() {
+            if debug_pageset_enabled() {
+                debug_pageset_log("PAGESET_PANIC=1 enabled; using legacy (unoptimized) pageset encoding");
+            }
+            return self.splinter.encode_to_bytes();
+        }
+
+        let mut canonical = self.splinter.clone().into_owned();
+        if debug_pageset_enabled() {
+            debug_pageset_log(&format!(
+                "encode pre-opt card={} first={:?} last={:?} has_zero={}",
+                canonical.cardinality(),
+                canonical.select(0),
+                canonical.last(),
+                canonical.contains(0),
+            ));
+        }
+        canonical.optimize();
+        let encoded = canonical.encode_to_bytes();
+        if debug_pageset_enabled() {
+            debug_pageset_log(&format!(
+                "encode post-opt card={} first={:?} last={:?} has_zero={} encoded_len={}",
+                canonical.cardinality(),
+                canonical.select(0),
+                canonical.last(),
+                canonical.contains(0),
+                encoded.len(),
+            ));
+        }
+        encoded
     }
     from_proxy(&mut self, proxy) {
-        *self = PageSet::new(
-            CowSplinter::from_bytes(proxy)
-                .map_err(|_| bilrost::DecodeErrorKind::InvalidValue)?
-        );
+        let proxy_len = proxy.len();
+        let decoded = CowSplinter::from_bytes(proxy)
+            .map_err(|_| bilrost::DecodeErrorKind::InvalidValue)?;
+        if debug_pageset_enabled() {
+            debug_pageset_log(&format!(
+                "decode proxy_len={} card={} first={:?} last={:?} has_zero={}",
+                proxy_len,
+                decoded.cardinality(),
+                decoded.select(0),
+                decoded.last(),
+                decoded.contains(0),
+            ));
+        }
+        *self = PageSet::new(decoded);
         Ok(())
     }
 );
@@ -174,5 +241,44 @@ impl SubAssign<&Self> for PageSet {
 impl BitOrAssign<Self> for PageSet {
     fn bitor_assign(&mut self, rhs: Self) {
         self.splinter.to_mut().bitor_assign(rhs.splinter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bilrost::{Message, OwnedMessage};
+
+    use crate::core::{
+        LogId, SegmentId,
+        commit::{Commit, SegmentIdx},
+        lsn::LSN,
+    };
+
+    use super::*;
+
+    fn decode_has_zero(pageset: PageSet) -> bool {
+        let segment = SegmentIdx::new(SegmentId::random(), pageset);
+        let commit = Commit::new(LogId::random(), LSN::new(1), PageCount::new(1))
+            .with_segment_idx(Some(segment));
+        let encoded = commit.encode_to_bytes();
+        let decoded = Commit::decode(encoded).expect("failed to decode Commit");
+        decoded
+            .segment_idx
+            .as_ref()
+            .is_some_and(|seg| seg.pageset.splinter().contains(0))
+    }
+
+    #[graft_test::test]
+    fn pageset_insert_roundtrip_boundary() {
+        for n in [7935u32, 7936, 8191, 8192] {
+            let mut pageset = PageSet::default();
+            for i in 1..=n {
+                pageset.insert(PageIdx::try_new(i).expect("invalid PageIdx"));
+            }
+            assert!(
+                !decode_has_zero(pageset),
+                "decoded pageset unexpectedly contained 0 for n={n}"
+            );
+        }
     }
 }

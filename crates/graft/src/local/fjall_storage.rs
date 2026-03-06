@@ -1,4 +1,9 @@
-use std::{fmt::Debug, ops::RangeInclusive, path::Path, sync::Arc};
+use std::{
+    fmt::Debug,
+    ops::RangeInclusive,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId, VolumeId,
@@ -11,9 +16,11 @@ use crate::core::{
     page::Page,
     pageset::PageSet,
 };
+use bilrost::{Message, OwnedMessage};
 use bytestring::ByteString;
 use fjall::{Batch, Instant, KvSeparationOptions, PartitionCreateOptions};
 use parking_lot::{Mutex, MutexGuard};
+use splinter_rs::PartitionRead;
 use tryiter::TryIteratorExt;
 
 use crate::{
@@ -89,6 +96,19 @@ pub struct FjallStorage {
 impl Debug for FjallStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FjallStorage").finish()
+    }
+}
+
+#[inline]
+fn debug_pageset_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GRAFT_DEBUG_PAGESET").is_some())
+}
+
+#[inline]
+fn debug_pageset_log(msg: &str) {
+    if debug_pageset_enabled() {
+        eprintln!("[graft-debug-pageset] {msg}");
     }
 }
 
@@ -664,6 +684,49 @@ impl<'a> ReadWriteGuard<'a> {
 
         let commit = Commit::new(volume.local.clone(), commit_lsn, page_count)
             .with_segment_idx(Some(segment));
+
+        if debug_pageset_enabled() {
+            if let Some(seg) = commit.segment_idx.as_ref() {
+                debug_pageset_log(&format!(
+                    "pre-insert commit vid={} log={} lsn={} page_count={} seg_cardinality={} seg_first={:?} seg_last={:?} seg_has_zero={}",
+                    volume.vid,
+                    volume.local,
+                    commit_lsn,
+                    page_count.to_u32(),
+                    seg.pageset.cardinality(),
+                    seg.pageset.first().map(|p| p.to_u32()),
+                    seg.pageset.last().map(|p| p.to_u32()),
+                    seg.pageset.splinter().contains(0),
+                ));
+            }
+
+            let encoded = commit.encode_to_bytes();
+            let encoded_len = encoded.len();
+            let decoded = Commit::decode(encoded)
+                .expect("BUG: failed to roundtrip decode Commit prior to storage insert");
+
+            if let Some(seg) = decoded.segment_idx.as_ref() {
+                let has_zero = seg.pageset.splinter().contains(0);
+                debug_pageset_log(&format!(
+                    "roundtrip decoded encoded_len={} seg_cardinality={} seg_first={:?} seg_last={:?} seg_has_zero={}",
+                    encoded_len,
+                    seg.pageset.cardinality(),
+                    seg.pageset.first().map(|p| p.to_u32()),
+                    seg.pageset.last().map(|p| p.to_u32()),
+                    has_zero,
+                ));
+                assert!(
+                    !has_zero,
+                    "BUG: Commit roundtrip decode introduced pageidx=0 \
+                     (vid={}, log={}, lsn={}, page_count={}, encoded_len={})",
+                    volume.vid,
+                    volume.local,
+                    commit_lsn,
+                    page_count.to_u32(),
+                    encoded_len
+                );
+            }
+        }
 
         // write the commit to storage
         self.read.storage.log.insert(commit.logref(), commit)?;

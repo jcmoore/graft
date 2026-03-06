@@ -1,5 +1,7 @@
 use crate::core::{PageCount, PageIdx, VolumeId, commit::SegmentIdx, page::Page};
 use culprit::{Result, ResultExt};
+use splinter_rs::PartitionRead;
+use std::sync::OnceLock;
 
 use crate::{
     GraftErr,
@@ -39,6 +41,19 @@ impl VolumeWriter {
             page_count,
             segment,
         }
+    }
+}
+
+#[inline]
+fn debug_pageset_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GRAFT_DEBUG_PAGESET").is_some())
+}
+
+#[inline]
+fn debug_pageset_log(msg: &str) {
+    if debug_pageset_enabled() {
+        eprintln!("[graft-debug-pageset] {msg}");
     }
 }
 
@@ -92,6 +107,17 @@ impl VolumeWrite for VolumeWriter {
     }
 
     fn commit(self) -> Result<VolumeReader, GraftErr> {
+        if debug_pageset_enabled() {
+            debug_pageset_log(&format!(
+                "volume_writer.commit vid={} page_count={} seg_cardinality={} seg_first={:?} seg_last={:?} seg_has_zero={}",
+                self.vid,
+                self.page_count.to_u32(),
+                self.segment.cardinality(),
+                self.segment.first().map(|p| p.to_u32()),
+                self.segment.last().map(|p| p.to_u32()),
+                self.segment.splinter().contains(0),
+            ));
+        }
         let snapshot = self
             .runtime
             .storage()

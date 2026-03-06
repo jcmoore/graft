@@ -603,3 +603,65 @@ fn volume_export(
         pluralize!(total_pages, "page")
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self},
+        io::Write,
+        sync::Arc,
+        time::Duration,
+    };
+
+    use graft::{local::fjall_storage::FjallStorage, remote::RemoteConfig};
+
+    use super::*;
+
+    #[test]
+    fn volume_import_boundary_4k_synthetic_files() {
+        for n in [7935usize, 7936, 8191, 8192] {
+            let path = std::env::temp_dir().join(format!(
+                "graft-import-boundary-{}-{}.bin",
+                std::process::id(),
+                n
+            ));
+            {
+                let mut f = File::create(&path).expect("failed to create synthetic import file");
+                f.write_all(&vec![0u8; n * PAGESIZE.as_usize()])
+                    .expect("failed to write synthetic import file");
+            }
+
+            let tokio_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            let remote = Arc::new(
+                RemoteConfig::Memory
+                    .build()
+                    .expect("failed to build remote"),
+            );
+            let storage = Arc::new(FjallStorage::open_temporary().expect("failed to open storage"));
+            let runtime = Runtime::new(
+                tokio_rt.handle().clone(),
+                remote,
+                storage,
+                Some(Duration::from_secs(3600)),
+            );
+
+            let vid = runtime
+                .volume_open(None, None, Some(LogId::random()))
+                .expect("failed to open volume")
+                .vid;
+            let writer = runtime.volume_writer(vid).expect("failed to open writer");
+            let result = volume_import(writer, path.clone());
+            fs::remove_file(&path).ok();
+
+            let out = result.expect("volume_import failed");
+            assert_eq!(
+                out,
+                format!("imported {n} {}", pluralize!(n, "page")),
+                "unexpected import result at n={n}"
+            );
+        }
+    }
+}

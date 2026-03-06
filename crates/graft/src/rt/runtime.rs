@@ -414,4 +414,41 @@ mod tests {
         });
         tokio_rt.block_on(task).unwrap();
     }
+
+    #[graft_test::test]
+    fn volume_writer_commit_pageset_boundary() {
+        for n in [7935u32, 7936, 8191, 8192] {
+            let tokio_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+            let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+            let runtime = Runtime::new(
+                tokio_rt.handle().clone(),
+                remote,
+                storage,
+                Some(Duration::from_secs(3600)),
+            );
+
+            let vid = runtime
+                .volume_open(None, None, Some(LogId::random()))
+                .unwrap()
+                .vid;
+
+            let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+            for i in 1..=n {
+                writer
+                    .write_page(PageIdx::try_new(i).unwrap(), Page::EMPTY.clone())
+                    .unwrap();
+            }
+
+            let reader = writer.commit().unwrap();
+            assert_eq!(
+                reader.page_count().unwrap().to_u32(),
+                n,
+                "unexpected page count after commit at n={n}"
+            );
+        }
+    }
 }
