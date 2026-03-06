@@ -349,13 +349,16 @@ impl VfsFile for VolFile {
             return Err(ErrCtx::InvalidVolumeState);
         };
 
-        assert_eq!(
-            size % PAGESIZE.as_usize(),
-            0,
-            "size must be an even multiple of {PAGESIZE}"
-        );
+        // SQLite may truncate to a size that is aligned to SQLite page size
+        // (commonly 4-8 KiB), which can be smaller than our internal page size.
+        // Keep enough full pages to preserve requested bytes.
+        let page_count = if size == 0 {
+            0
+        } else {
+            size.div_ceil(PAGESIZE.as_usize())
+        };
 
-        let pages: PageCount = (size / PAGESIZE.as_usize())
+        let pages: PageCount = page_count
             .try_into()
             .expect("size too large");
 

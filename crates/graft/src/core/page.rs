@@ -8,7 +8,16 @@ use thiserror::Error;
 
 use crate::core::byte_unit::ByteUnit;
 
-pub const PAGESIZE: ByteUnit = ByteUnit::from_kb(4);
+const GRAFT_PAGESIZE_KB: u64 = include!(concat!(env!("OUT_DIR"), "/graft_pagesize_kb.rs"));
+static_assertions::const_assert!(
+    GRAFT_PAGESIZE_KB == 4
+        || GRAFT_PAGESIZE_KB == 8
+        || GRAFT_PAGESIZE_KB == 16
+        || GRAFT_PAGESIZE_KB == 32
+        || GRAFT_PAGESIZE_KB == 64
+);
+
+pub const PAGESIZE: ByteUnit = ByteUnit::from_kb(GRAFT_PAGESIZE_KB);
 static_assertions::const_assert!(PAGESIZE.is_power_of_two());
 
 static STATIC_EMPTY_PAGE: [u8; PAGESIZE.as_usize()] = [0; PAGESIZE.as_usize()];

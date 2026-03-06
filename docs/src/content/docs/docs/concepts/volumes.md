@@ -7,7 +7,7 @@ Graft organizes data into **Volumes**.
 
 ## What is a Volume?
 
-A **Volume** in Graft is a sparse, append-only collection of fixed-size 4 KiB pages. Pages are indexed starting at 1, and not every PageIdx needs to be filled—Volumes are inherently sparse. Applications can write to any PageIdx, and the Volume will automatically grow to accommodate the highest written index.
+A **Volume** in Graft is a sparse, append-only collection of fixed-size 64 KiB pages. Pages are indexed starting at 1, and not every PageIdx needs to be filled—Volumes are inherently sparse. Applications can write to any PageIdx, and the Volume will automatically grow to accommodate the highest written index.
 
 Volumes are highly flexible and can represent:
 

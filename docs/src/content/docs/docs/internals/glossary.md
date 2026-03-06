@@ -20,7 +20,7 @@ description: Glossary of Graft terms.
   A sparse data object consisting of Pages located at PageIdxs starting from 1. Volumes are referred to by their Volume ID. Each Volume tracks a local Log and a remote Log for replication. See [Volumes](/docs/concepts/volumes) for details.
 
 - **Page**
-  A fixed-length block of storage. The default size is 4 KiB (4096 bytes).
+  A fixed-length block of storage. The default size is 64 KiB (65536 bytes).
 
 - **PageIdx**
   The index of a page within a volume. The first page of a volume has a page index of 1.

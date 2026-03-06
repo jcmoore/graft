@@ -8,6 +8,14 @@ cd "${GIT_ROOT}"
 
 # invert diff colors so that expected lines are green
 DIFF_PALETTE="ad=1;38;5;9:de=1;38;5;154"
+DIFF_BIN="diff"
+if command -v gdiff >/dev/null 2>&1; then
+    DIFF_BIN="gdiff"
+fi
+DIFF_ARGS=(-u)
+if "${DIFF_BIN}" --help 2>&1 | grep -q -- "--palette"; then
+    DIFF_ARGS=(--color=always --palette="${DIFF_PALETTE}" -u)
+fi
 
 # load the filter from the first argument
 FILTER="${1:-}"
@@ -84,7 +92,7 @@ for TEST in ${TESTS}; do
         echo "${OUTPUT}" >"${EXPECTED}"
     elif [ -f "${EXPECTED}" ]; then
         set +e
-        DIFF=$(echo "${OUTPUT}" | diff --color=always --palette="${DIFF_PALETTE}" -u --label "Expected Output" "${EXPECTED}" --label "Actual output" -)
+        DIFF=$(echo "${OUTPUT}" | "${DIFF_BIN}" "${DIFF_ARGS[@]}" --label "Expected Output" "${EXPECTED}" --label "Actual output" -)
         set -e
         if [ -n "${DIFF}" ]; then
             echo "TEST FAILURE: Diff between actual and expected output for: ${TEST}"
