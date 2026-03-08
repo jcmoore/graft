@@ -289,43 +289,47 @@ impl VfsFile for VolFile {
     }
 
     fn read(&mut self, offset: usize, data: &mut [u8]) -> Result<usize, ErrCtx> {
-        // locate the page offset of the requested page
-        let pageidx: PageIdx = ((offset / PAGESIZE.as_usize()) + 1)
-            .try_into()
-            .expect("offset out of volume range");
-        // local_offset is the offset *within* the requested page
-        let local_offset = offset % PAGESIZE;
+        // SQLite can issue reads spanning multiple pages. Split into per-page chunks.
+        let mut read = 0usize;
+        while read < data.len() {
+            let abs_offset = offset + read;
+            let pageidx: PageIdx = ((abs_offset / PAGESIZE.as_usize()) + 1)
+                .try_into()
+                .expect("offset out of volume range");
+            let local_offset = abs_offset % PAGESIZE;
+            let chunk_len = (PAGESIZE - local_offset).as_usize().min(data.len() - read);
 
-        assert!(
-            local_offset + data.len() <= PAGESIZE,
-            "read must not cross page boundary"
-        );
+            let page = match &mut self.state {
+                VolFileState::Idle => {
+                    // sqlite sometimes reads the database header without holding a
+                    // lock, in this case we are expected to read from the latest
+                    // snapshot
+                    let reader = self.runtime.volume_reader(self.vid.clone())?;
+                    reader.read_page(pageidx)?
+                }
+                VolFileState::Shared { reader } => reader.read_page(pageidx)?,
+                VolFileState::Reserved { writer } => writer.read_page(pageidx)?,
+                VolFileState::Committing => return Err(ErrCtx::InvalidVolumeState),
+            };
 
-        // load the page
-        let page = match &mut self.state {
-            VolFileState::Idle => {
-                // sqlite sometimes reads the database header without holding a
-                // lock, in this case we are expected to read from the latest
-                // snapshot
-                let reader = self.runtime.volume_reader(self.vid.clone())?;
-                reader.read_page(pageidx)?
-            }
-            VolFileState::Shared { reader } => reader.read_page(pageidx)?,
-            VolFileState::Reserved { writer } => writer.read_page(pageidx)?,
-            VolFileState::Committing => return Err(ErrCtx::InvalidVolumeState),
-        };
-
-        let range = local_offset.as_usize()..(local_offset + data.len()).as_usize();
-        data.copy_from_slice(&page[range]);
+            let src_range = local_offset.as_usize()..(local_offset + chunk_len).as_usize();
+            let dst_range = read..read + chunk_len;
+            data[dst_range].copy_from_slice(&page[src_range]);
+            read += chunk_len;
+        }
 
         // check to see if SQLite is reading the file change counter, and if so,
         // overwrite it with a counter derived from the current snapshot
-        if pageidx == PageIdx::FIRST
-            && local_offset <= FILE_CHANGE_COUNTER_OFFSET
-            && local_offset + data.len() >= FILE_CHANGE_COUNTER_OFFSET + 4
+        let first_page_idx: PageIdx = ((offset / PAGESIZE.as_usize()) + 1)
+            .try_into()
+            .expect("offset out of volume range");
+        let first_local_offset = offset % PAGESIZE;
+        if first_page_idx == PageIdx::FIRST
+            && first_local_offset <= FILE_CHANGE_COUNTER_OFFSET
+            && first_local_offset + data.len() >= FILE_CHANGE_COUNTER_OFFSET + 4
         {
             // find the location of the file change counter within the out buffer
-            let fcc_offset = FILE_CHANGE_COUNTER_OFFSET - local_offset.as_usize();
+            let fcc_offset = FILE_CHANGE_COUNTER_OFFSET - first_local_offset.as_usize();
 
             // compute the file change counter by hashing the snapshot.
             // IMPORTANT: we use DefaultHasher which has a fixed seed/secret of
@@ -369,60 +373,55 @@ impl VfsFile for VolFile {
             return Err(ErrCtx::InvalidVolumeState);
         };
 
-        // locate the requested page index
-        let page_idx: PageIdx = ((offset / PAGESIZE.as_usize()) + 1)
-            .try_into()
-            .expect("offset out of volume range");
-        // local_offset is the offset *within* the requested page
-        let local_offset = offset % PAGESIZE;
+        // SQLite can issue writes spanning multiple pages. Split into per-page chunks.
+        let mut written = 0usize;
+        while written < data.len() {
+            let abs_offset = offset + written;
+            let page_idx: PageIdx = ((abs_offset / PAGESIZE.as_usize()) + 1)
+                .try_into()
+                .expect("offset out of volume range");
+            let local_offset = abs_offset % PAGESIZE;
+            let chunk_len = (PAGESIZE - local_offset)
+                .as_usize()
+                .min(data.len() - written);
+            let chunk = &data[written..written + chunk_len];
 
-        assert!(
-            local_offset + data.len() <= PAGESIZE,
-            "write must not cross page boundary"
-        );
+            // If this is a full write to page 1 and only the header counters changed,
+            // we can safely ignore it.
+            if page_idx == PageIdx::FIRST && chunk_len == PAGESIZE && local_offset == 0 {
+                let existing: Page = writer.read_page(page_idx)?;
 
-        // if this is a write to the first page, and the write only changes the
-        // file change counter and the version valid for number, we can ignore this write
-        if page_idx == PageIdx::FIRST && data.len() == PAGESIZE && local_offset == 0 {
-            let existing: Page = writer.read_page(page_idx)?;
+                debug_assert_eq!(chunk.len(), existing.len(), "page size mismatch");
 
-            debug_assert_eq!(data.len(), existing.len(), "page size mismatch");
+                let fcc = FILE_CHANGE_COUNTER_OFFSET..FILE_CHANGE_COUNTER_OFFSET + 4;
+                let vvf = VERSION_VALID_FOR_NUMBER_OFFSET..VERSION_VALID_FOR_NUMBER_OFFSET + 4;
 
-            let fcc = FILE_CHANGE_COUNTER_OFFSET..FILE_CHANGE_COUNTER_OFFSET + 4;
-            let vvf = VERSION_VALID_FOR_NUMBER_OFFSET..VERSION_VALID_FOR_NUMBER_OFFSET + 4;
+                let unchanged = chunk[..fcc.start] == existing[..fcc.start]
+                    && chunk[fcc.end..vvf.start] == existing[fcc.end..vvf.start]
+                    && chunk[vvf.end..] == existing[vvf.end..];
 
-            // check the header page is unchanged while ignoring the file change
-            // counter and version valid for number
-            let unchanged =
-                // prefix [0,24)
-                data[..fcc.start]           == existing[..fcc.start] &&
-                // middle (28,92)
-                data[fcc.end..vvf.start]    == existing[fcc.end..vvf.start] &&
-                // suffix (96, end]
-                data[vvf.end..]             == existing[vvf.end..];
-
-            if unchanged {
-                tracing::trace!(
-                    "ignoring write to header page, as only file change counter and version valid for number changed"
-                );
-                return Ok(data.len());
+                if unchanged {
+                    tracing::trace!(
+                        "ignoring write to header page, as only file change counter and version valid for number changed"
+                    );
+                    written += chunk_len;
+                    continue;
+                }
             }
+
+            let page = if chunk_len == PAGESIZE {
+                Page::try_from(chunk).expect("chunk is a full page")
+            } else {
+                let mut page: BytesMut = writer.read_page(page_idx)?.into();
+                let range = local_offset.as_usize()..(local_offset + chunk_len).as_usize();
+                page[range].copy_from_slice(chunk);
+                page.try_into().expect("we did not change the page size")
+            };
+
+            writer.write_page(page_idx, page)?;
+            written += chunk_len;
         }
 
-        let page = if data.len() == PAGESIZE {
-            // writing a full page
-            Page::try_from(data).expect("data is a full page")
-        } else {
-            // writing a partial page
-            // we need to read and then update the page
-            let mut page: BytesMut = writer.read_page(page_idx)?.into();
-            // SAFETY: we already verified that the write does not cross a page boundary
-            let range = local_offset.as_usize()..(local_offset + data.len()).as_usize();
-            page[range].copy_from_slice(data);
-            page.try_into().expect("we did not change the page size")
-        };
-
-        writer.write_page(page_idx, page)?;
         Ok(data.len())
     }
 }
