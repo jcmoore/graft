@@ -1,6 +1,6 @@
 use graft::core::{LogId, PageCount};
 use graft_test::GraftTestRuntime;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 #[test]
 fn test_sync_and_reset() {
@@ -293,4 +293,49 @@ fn test_sqlite_query_only_fetches_needed_pages() {
             .to_usize(),
         0
     );
+}
+
+#[test]
+fn test_sqlite_cross_page_io_no_panic() {
+    graft_test::ensure_test_env();
+
+    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let sqlite = runtime.open_sqlite("cross-page-io", None);
+
+    sqlite
+        .execute_batch(
+            r#"
+            PRAGMA journal_mode=MEMORY;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA page_size=16384;
+
+            CREATE TABLE IF NOT EXISTS chunks (
+                chunk_index INTEGER PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+    let page_size: i64 = sqlite
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(page_size, 16384);
+
+    let payload = vec![0x5a_u8; 8192];
+    for i in 0_i64..128_i64 {
+        sqlite
+            .execute(
+                "INSERT OR REPLACE INTO chunks (chunk_index, data) VALUES (?1, ?2)",
+                params![i, payload],
+            )
+            .unwrap();
+    }
+
+    let count: i64 = sqlite
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 128);
+
+    runtime.shutdown().unwrap();
 }
