@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>graft-opfs Browser Replication Smoke</title>
+    <style>
+      :root {
+        color-scheme: light;
+      }
+
+      body {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        margin: 2rem;
+        line-height: 1.4;
+        background:
+          radial-gradient(circle at top left, #e4f6ff, transparent 25rem),
+          linear-gradient(180deg, #fffdfa, #eef6f5);
+      }
+
+      pre {
+        background: rgba(255, 255, 255, 0.9);
+        padding: 1rem;
+        border-radius: 8px;
+        overflow: auto;
+        border: 1px solid #d8e7e3;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>graft-opfs Browser Replication Smoke</h1>
+    <p>Requires the local SeaweedFS smoke stack and the same-origin proxy server.</p>
+    <pre id="output">booting...</pre>
+    <script type="module" src="./replication-smoke.js"></script>
+  </body>
+</html>

@@ -1,0 +1,49 @@
+[package]
+name = "graft-bilrost-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WASM ES module for encoding/decoding Graft's bilrost wire format"
+license = "MIT OR Apache-2.0"
+
+[lib]
+# cdylib  → .wasm binary used by wasm-bindgen/wasm-pack
+# rlib    → native Rust tests run with `cargo test`
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Must match the version used by the Graft workspace.
+bilrost        = "=0.1014.1"
+bytes          = "1"
+bs58           = "0.5"
+
+# WASM / JS interop
+wasm-bindgen          = "0.2"
+serde                 = { version = "1", features = ["derive"] }
+serde-wasm-bindgen    = "0.6"
+js-sys                = "0.3"
+
+# CRC64-NVME checksum (used by the pure-Rust Splinter v2 codec on wasm32).
+crc64fast-nvme        = "1"
+
+# Minimal panic handler for WASM; dramatically shrinks binary size
+console_error_panic_hook = { version = "0.1", optional = true }
+
+# splinter-rs uses bitvec::BitBox<u64> which requires u64: BitStore; that
+# trait is not implemented on wasm32-unknown-unknown without 64-bit atomics.
+# Gate to non-wasm32 targets where we use it directly.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+splinter-rs    = "=0.12.1"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[features]
+default = ["console_error_panic_hook"]
+
+[profile.release]
+opt-level     = "s"   # optimise for size
+lto           = true
+codegen-units = 1
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Os"]   # binaryen wasm-opt pass (optional, requires binaryen installed)
