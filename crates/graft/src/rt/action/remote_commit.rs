@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 
+use bilrost::Message;
 use crate::core::{
     CommitHashBuilder, LogId, PageCount, PageIdx, SegmentId, VolumeId,
     commit::{Commit, SegmentIdx},
@@ -8,6 +9,7 @@ use crate::core::{
     lsn::LSN,
 };
 use bytes::Bytes;
+use md5::{Digest, Md5};
 use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::thin_vec;
 use tokio::task::spawn_blocking;
@@ -16,7 +18,7 @@ use tryiter::TryIteratorExt;
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::FjallStorage,
-    remote::{Remote, segment::SegmentBuilder},
+    remote::{Remote, SegmentUploadMetadata, segment::SegmentBuilder},
     rt::action::{Action, FetchLog},
     snapshot::Snapshot,
     volume::PendingCommit,
@@ -50,8 +52,35 @@ impl Action for RemoteCommit {
                 .expect("build_segment task failed")?
         };
 
+        // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
+        let maybe_checkpoint = if segment_idx.page_count() == plan.page_count {
+            thin_vec![plan.commit_ref.lsn]
+        } else {
+            thin_vec![]
+        };
+
+        let commit = Commit::new(
+            plan.commit_ref.log().clone(),
+            plan.commit_ref.lsn(),
+            plan.page_count,
+        )
+        .with_commit_hash(Some(commit_hash.clone()))
+        .with_segment_idx(Some(segment_idx.clone()))
+        .with_checkpoints(maybe_checkpoint);
+
+        let encoded_commit = commit.encode_to_bytes();
+
         remote
-            .put_segment(segment_idx.sid(), segment_chunks)
+            .put_segment(
+                segment_idx.sid(),
+                segment_chunks,
+                Some(&SegmentUploadMetadata {
+                    expected_log: commit.log.serialize(),
+                    expected_lsn: commit.lsn.to_string(),
+                    expected_commit_hash: commit_hash.to_string(),
+                    expected_commit_etag: format!("\"{:x}\"", Md5::digest(&encoded_commit)),
+                }),
+            )
             .await?;
 
         tracing::debug!(
@@ -79,22 +108,6 @@ impl Action for RemoteCommit {
             },
         )?;
 
-        // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
-        let maybe_checkpoint = if segment_idx.page_count() == plan.page_count {
-            thin_vec![plan.commit_ref.lsn]
-        } else {
-            thin_vec![]
-        };
-
-        let commit = Commit::new(
-            plan.commit_ref.log().clone(),
-            plan.commit_ref.lsn(),
-            plan.page_count,
-        )
-        .with_commit_hash(Some(commit_hash.clone()))
-        .with_segment_idx(Some(segment_idx))
-        .with_checkpoints(maybe_checkpoint);
-
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
             "RemoteCommit: before commit",
@@ -103,7 +116,7 @@ impl Action for RemoteCommit {
         );
 
         // issue the remote commit!
-        let result = remote.put_commit(&commit).await;
+        let result = remote.put_commit(&commit, encoded_commit).await;
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(

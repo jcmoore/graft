@@ -1,7 +1,7 @@
-use std::{future, ops::Range, time::Duration};
+use std::{collections::HashMap, future, ops::Range, time::Duration};
 
 use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, lsn::LSN};
-use bilrost::{Message, OwnedMessage};
+use bilrost::OwnedMessage;
 use bytes::Bytes;
 use futures::{
     Stream, StreamExt, TryStreamExt,
@@ -20,6 +20,31 @@ use thiserror::Error;
 pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentUploadMetadata {
+    pub expected_log: String,
+    pub expected_lsn: String,
+    pub expected_commit_hash: String,
+    pub expected_commit_etag: String,
+}
+
+impl SegmentUploadMetadata {
+    fn as_user_metadata(&self) -> HashMap<String, String> {
+        HashMap::from([
+            ("graft-expected-log".to_string(), self.expected_log.clone()),
+            ("graft-expected-lsn".to_string(), self.expected_lsn.clone()),
+            (
+                "graft-expected-commit-hash".to_string(),
+                self.expected_commit_hash.clone(),
+            ),
+            (
+                "graft-expected-commit-etag".to_string(),
+                self.expected_commit_etag.clone(),
+            ),
+        ])
+    }
+}
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -190,12 +215,12 @@ impl Remote {
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit),
         fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
     )]
-    pub async fn put_commit(&self, commit: &Commit) -> Result<()> {
+    pub async fn put_commit(&self, commit: &Commit, encoded: Bytes) -> Result<()> {
         let path = RemotePath::Commit(commit.log(), commit.lsn()).build();
         self.store
             .write_options(
                 &path,
-                commit.encode_to_bytes(),
+                encoded,
                 WriteOptions {
                     // Perform an atomic write operation, returning
                     // a precondition error if the commit already exists
@@ -219,13 +244,16 @@ impl Remote {
         &self,
         sid: &SegmentId,
         chunks: I,
+        metadata: Option<&SegmentUploadMetadata>,
     ) -> Result<()> {
         let path = RemotePath::Segment(sid).build();
-        let mut w = self
-            .store
-            .writer_with(&path)
-            .concurrent(REMOTE_CONCURRENCY)
-            .await?;
+        let mut req = self.store.writer_with(&path).concurrent(REMOTE_CONCURRENCY);
+        if let Some(metadata) =
+            metadata.filter(|_| self.store.info().full_capability().write_with_user_metadata)
+        {
+            req = req.user_metadata(metadata.as_user_metadata());
+        }
+        let mut w = req.await?;
         let mut size = 0;
         for chunk in chunks {
             size += chunk.len();

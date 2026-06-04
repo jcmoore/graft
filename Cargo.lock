@@ -1015,6 +1015,7 @@ dependencies = [
  "futures",
  "hashbrown 0.16.1",
  "itertools 0.14.0",
+ "md-5",
  "opendal",
  "parking_lot",
  "precept",
