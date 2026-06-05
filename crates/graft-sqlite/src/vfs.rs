@@ -103,6 +103,10 @@ impl GraftRuntimeRegistry {
         self.runtimes.lock().insert(token, runtime);
     }
 
+    pub fn remove(&self, token: &str) -> Option<Runtime> {
+        self.runtimes.lock().remove(token)
+    }
+
     fn get(&self, token: &str) -> Option<Runtime> {
         self.runtimes.lock().get(token).cloned()
     }

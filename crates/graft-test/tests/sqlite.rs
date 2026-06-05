@@ -181,6 +181,39 @@ fn test_token_registry_rejects_missing_and_unknown_tokens() {
 }
 
 #[test]
+fn test_token_registry_removed_token_rejects_new_connections() {
+    graft_test::ensure_test_env();
+
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let registry = GraftRuntimeRegistry::default();
+    registry.insert(
+        "known".to_string(),
+        std::ops::Deref::deref(&runtime).clone(),
+    );
+
+    let vfs_name = unique_token_vfs_name();
+    register_static(
+        vfs_name.clone(),
+        GraftVfs::new_with_token_registry(None, registry.clone()),
+        RegisterOpts { make_default: false },
+    )
+    .expect("failed to register token-aware vfs");
+    let vfs_name = vfs_name.to_str().unwrap();
+
+    let sqlite =
+        Connection::open(format!("file:removed-token?vfs={vfs_name}&token=known")).unwrap();
+    sqlite
+        .execute("CREATE TABLE t (value INTEGER)", [])
+        .unwrap();
+    drop(sqlite);
+
+    assert!(registry.remove("known").is_some());
+    assert!(Connection::open(format!("file:removed-token?vfs={vfs_name}&token=known")).is_err());
+
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn test_export() {
     graft_test::ensure_test_env();
 

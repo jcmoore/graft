@@ -327,7 +327,7 @@ unsafe extern "C" fn graft_register_config_sql(
 
     let result = (|| {
         let token = unsafe { sqlite_arg_text(argv, 0)? };
-        let config_json = unsafe { sqlite_arg_text(argv, 1)? };
+        let config_json = unsafe { sqlite_arg_text_opt(argv, 1)? };
         register_graft_config_inner(token, config_json)
     })();
 
@@ -340,10 +340,15 @@ unsafe extern "C" fn graft_register_config_sql(
 }
 
 #[cfg(feature = "dynamic")]
-fn register_graft_config_inner(token: &[u8], config_json: &[u8]) -> Result<(), InitErr> {
+fn register_graft_config_inner(token: &[u8], config_json: Option<&[u8]>) -> Result<(), InitErr> {
     let token = std::str::from_utf8(token)
         .map_err(|_| vars::SQLITE_MISUSE)?
         .to_owned();
+    let Some(config_json) = config_json else {
+        graft_registry().remove(&token);
+        return Ok(());
+    };
+
     let config: GraftConfig = serde_json::from_slice(config_json)?;
     let runtime = setup_graft(config)?;
     graft_registry().insert(token, runtime);
@@ -361,6 +366,14 @@ unsafe fn sqlite_arg_text<'a>(
     argv: *mut *mut SqliteValue,
     idx: usize,
 ) -> Result<&'a [u8], InitErr> {
+    unsafe { sqlite_arg_text_opt(argv, idx)? }.ok_or_else(|| vars::SQLITE_MISUSE.into())
+}
+
+#[cfg(feature = "dynamic")]
+unsafe fn sqlite_arg_text_opt<'a>(
+    argv: *mut *mut SqliteValue,
+    idx: usize,
+) -> Result<Option<&'a [u8]>, InitErr> {
     let api = unsafe { sqlite_api()? };
     let value_text: SqliteValueText =
         unsafe { mem::transmute(api.value_text.ok_or(vars::SQLITE_INTERNAL)?) };
@@ -369,12 +382,63 @@ unsafe fn sqlite_arg_text<'a>(
     let value = unsafe { *argv.add(idx) };
     let ptr = unsafe { value_text(value) };
     if ptr.is_null() {
-        return Err(vars::SQLITE_MISUSE.into());
+        return Ok(None);
     }
     let len: usize = unsafe { value_bytes(value) }
         .try_into()
         .map_err(|_| vars::SQLITE_MISUSE)?;
-    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+    Ok(Some(unsafe { slice::from_raw_parts(ptr, len) }))
+}
+
+#[cfg(all(test, feature = "dynamic"))]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_token() -> String {
+        let id = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("test-token-{id}")
+    }
+
+    fn memory_config_json(data_dir: &Path) -> Vec<u8> {
+        let config = GraftConfig {
+            remote: RemoteConfig::Memory,
+            data_dir: data_dir.to_path_buf(),
+            autosync: None,
+        };
+        serde_json::to_vec(&config).unwrap()
+    }
+
+    fn expect_ok(result: Result<(), InitErr>) {
+        if let Err(err) = result {
+            panic!("{}", err.1);
+        }
+    }
+
+    #[test]
+    fn register_graft_config_inner_registers_and_deregisters_token() {
+        let token = unique_token();
+        graft_registry().remove(&token);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_json = memory_config_json(&temp_dir.path().join("registered"));
+        expect_ok(register_graft_config_inner(
+            token.as_bytes(),
+            Some(&config_json),
+        ));
+        assert!(graft_registry().remove(&token).is_some());
+
+        let config_json = memory_config_json(&temp_dir.path().join("deregistered"));
+        expect_ok(register_graft_config_inner(
+            token.as_bytes(),
+            Some(&config_json),
+        ));
+        expect_ok(register_graft_config_inner(token.as_bytes(), None));
+        assert!(graft_registry().remove(&token).is_none());
+    }
 }
 
 #[cfg(feature = "dynamic")]

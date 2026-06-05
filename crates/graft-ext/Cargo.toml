@@ -28,6 +28,9 @@ default = ["dynamic"]
 dynamic = ["sqlite-plugin/dynamic"]
 static = ["sqlite-plugin/static"]
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
 
