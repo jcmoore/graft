@@ -1,4 +1,7 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Mutex, MutexGuard},
+};
 
 use graft::{
     core::{LogId, PageIdx, page::Page},
@@ -10,9 +13,19 @@ use graft_test::{
     workload::{Env, bank_setup, bank_tx, bank_validate},
 };
 
+static FAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_fault_test() -> MutexGuard<'static, ()> {
+    // Precept fault state is process-global. These tests arm faults and helper
+    // paths like bank_setup/bank_validate call disable_all(), so running this
+    // file's tests concurrently can clear another test's pending fault.
+    FAULT_TEST_LOCK.lock().expect("fault test lock poisoned")
+}
+
 #[test]
 fn test_skip_segment_cache() {
     graft_test::ensure_test_env();
+    let _guard = lock_fault_test();
 
     let runtime = GraftTestRuntime::with_memory_remote();
 
@@ -57,6 +70,8 @@ fn test_skip_segment_cache() {
 #[test]
 fn test_bank_balance_skip_seg_cache() {
     graft_test::ensure_test_env();
+    let _guard = lock_fault_test();
+
     let mut runtime = GraftTestRuntime::with_memory_remote();
 
     // setup the main tag
@@ -92,6 +107,7 @@ fn test_bank_balance_skip_seg_cache() {
 #[test]
 fn test_crash_after_commit_recovery() {
     graft_test::ensure_test_env();
+    let _guard = lock_fault_test();
 
     let mut runtime = GraftTestRuntime::with_memory_remote();
 
