@@ -163,6 +163,12 @@ fn main_inner() -> Result<(), TestErr> {
         RemoteType::S3Compatible => RemoteConfig::S3Compatible {
             bucket: "primary".to_string(),
             prefix: None,
+            endpoint: None,
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            disable_config_load: false,
         },
     };
 

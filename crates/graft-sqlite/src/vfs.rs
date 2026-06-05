@@ -8,7 +8,7 @@ use sqlite_plugin::{
         self, SQLITE_BUSY, SQLITE_BUSY_SNAPSHOT, SQLITE_CANTOPEN, SQLITE_INTERNAL, SQLITE_IOERR,
         SQLITE_NOTFOUND,
     },
-    vfs::{Pragma, PragmaErr, SqliteErr, Vfs, VfsResult},
+    vfs::{Pragma, PragmaErr, SqliteErr, UriParams, Vfs, VfsResult},
 };
 use thiserror::Error;
 
@@ -30,6 +30,12 @@ pub enum ErrCtx {
 
     #[error("Tag not found")]
     TagNotFound,
+
+    #[error("Graft token is required")]
+    TokenRequired,
+
+    #[error("Graft token not found")]
+    TokenNotFound,
 
     #[error("Transaction is busy")]
     Busy,
@@ -63,6 +69,8 @@ impl ErrCtx {
         match self {
             ErrCtx::UnknownPragma => SQLITE_NOTFOUND,
             ErrCtx::TagNotFound => SQLITE_CANTOPEN,
+            ErrCtx::TokenRequired => SQLITE_CANTOPEN,
+            ErrCtx::TokenNotFound => SQLITE_CANTOPEN,
             ErrCtx::Busy => SQLITE_BUSY,
             ErrCtx::BusySnapshot => SQLITE_BUSY_SNAPSHOT,
             ErrCtx::Graft(err) => Self::map_graft_err(err),
@@ -85,15 +93,80 @@ impl ErrCtx {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct GraftRuntimeRegistry {
+    runtimes: Arc<Mutex<HashMap<String, Runtime>>>,
+}
+
+impl GraftRuntimeRegistry {
+    pub fn insert(&self, token: String, runtime: Runtime) {
+        self.runtimes.lock().insert(token, runtime);
+    }
+
+    fn get(&self, token: &str) -> Option<Runtime> {
+        self.runtimes.lock().get(token).cloned()
+    }
+}
+
+enum RuntimeMode {
+    Single(Runtime),
+    TokenRegistry {
+        default_runtime: Option<Runtime>,
+        registry: GraftRuntimeRegistry,
+    },
+}
+
 pub struct GraftVfs {
-    runtime: Runtime,
+    runtime: RuntimeMode,
     // VolFile locks keyed by tag
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl GraftVfs {
+    fn resolve(
+        &self,
+        path: &str,
+        uri: Option<&UriParams<'_>>,
+    ) -> Result<(Runtime, String, String), ErrCtx> {
+        match &self.runtime {
+            RuntimeMode::Single(runtime) => Ok((runtime.clone(), path.to_owned(), path.to_owned())),
+            RuntimeMode::TokenRegistry { default_runtime, registry } => {
+                let token = uri
+                    .map(|uri| uri.get("token").map_err(|_| ErrCtx::TokenRequired))
+                    .transpose()?
+                    .flatten()
+                    .map(Cow::into_owned);
+
+                let Some(token) = token else {
+                    let Some(runtime) = default_runtime else {
+                        return Err(ErrCtx::TokenRequired);
+                    };
+                    return Ok((runtime.clone(), path.to_owned(), path.to_owned()));
+                };
+
+                let runtime = registry.get(&token).ok_or(ErrCtx::TokenNotFound)?;
+                let tag = path.to_owned();
+                let lock_key = format!("{token}:{tag}");
+                Ok((runtime, tag, lock_key))
+            }
+        }
+    }
+
+    pub fn new_with_token_registry(
+        default_runtime: Option<Runtime>,
+        registry: GraftRuntimeRegistry,
+    ) -> Self {
+        Self {
+            runtime: RuntimeMode::TokenRegistry { default_runtime, registry },
+            locks: Default::default(),
+        }
+    }
+
     pub fn new(runtime: Runtime) -> Self {
-        Self { runtime, locks: Default::default() }
+        Self {
+            runtime: RuntimeMode::Single(runtime),
+            locks: Default::default(),
+        }
     }
 }
 
@@ -119,18 +192,37 @@ impl Vfs for GraftVfs {
         )
     }
 
-    fn access(&self, path: &str, flags: AccessFlags) -> VfsResult<bool> {
+    fn access_uri(&self, path: &str, uri: UriParams<'_>, flags: AccessFlags) -> VfsResult<bool> {
         tracing::trace!("access: path={path:?}; flags={flags:?}");
-        ErrCtx::wrap(move || Ok(self.runtime.tag_exists(path)?))
+        ErrCtx::wrap(move || {
+            let (runtime, tag, _) = self.resolve(path, Some(&uri))?;
+            Ok(runtime.tag_exists(&tag)?)
+        })
     }
 
-    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Self::Handle> {
+    fn access(&self, path: &str, flags: AccessFlags) -> VfsResult<bool> {
+        tracing::trace!("access: path={path:?}; flags={flags:?}");
+        ErrCtx::wrap(move || {
+            let (runtime, tag, _) = self.resolve(path, None)?;
+            Ok(runtime.tag_exists(&tag)?)
+        })
+    }
+}
+
+impl GraftVfs {
+    fn open_inner(
+        &self,
+        path: Option<&str>,
+        uri: Option<&UriParams<'_>>,
+        opts: OpenOpts,
+    ) -> VfsResult<FileHandle> {
         tracing::trace!("open: path={path:?}, opts={opts:?}");
         ErrCtx::wrap(move || {
             // we only open a Volume for main database files
             if opts.kind() == OpenKind::MainDb
                 && let Some(tag) = path
             {
+                let (runtime, tag, lock_key) = self.resolve(tag, uri)?;
                 let can_create = matches!(
                     opts.mode(),
                     OpenMode::ReadWrite {
@@ -140,24 +232,30 @@ impl Vfs for GraftVfs {
 
                 let vid = if can_create {
                     // create the volume if needed
-                    if let Some(vid) = self.runtime.tag_get(tag)? {
+                    if let Some(vid) = runtime.tag_get(&tag)? {
                         vid
                     } else {
-                        let volume = self.runtime.volume_open(None, None, None)?;
-                        self.runtime.tag_replace(tag, volume.vid.clone())?;
+                        let volume = runtime.volume_open(None, None, None)?;
+                        runtime.tag_replace(&tag, volume.vid.clone())?;
                         volume.vid
                     }
                 } else {
                     // just get the existing volume
-                    self.runtime.tag_get(tag)?.ok_or(ErrCtx::TagNotFound)?
+                    runtime.tag_get(&tag)?.ok_or(ErrCtx::TagNotFound)?
                 };
 
                 // get or create a reserved lock for this Volume
-                let reserved_lock = self.locks.lock().entry(tag.to_owned()).or_default().clone();
+                let reserved_lock = self
+                    .locks
+                    .lock()
+                    .entry(lock_key.clone())
+                    .or_default()
+                    .clone();
 
-                return Ok(VolFile::new(
-                    self.runtime.clone(),
-                    tag.to_owned(),
+                return Ok(VolFile::new_with_lock_key(
+                    runtime,
+                    tag,
+                    lock_key,
                     vid,
                     opts,
                     reserved_lock,
@@ -168,6 +266,21 @@ impl Vfs for GraftVfs {
             // all other files use in-memory storage
             Ok(MemFile::default().into())
         })
+    }
+}
+
+impl Vfs for GraftVfs {
+    fn open(&self, path: Option<&str>, opts: OpenOpts) -> VfsResult<Self::Handle> {
+        self.open_inner(path, None, opts)
+    }
+
+    fn open_uri(
+        &self,
+        path: Option<&str>,
+        uri: UriParams<'_>,
+        opts: OpenOpts,
+    ) -> VfsResult<Self::Handle> {
+        self.open_inner(path, Some(&uri), opts)
     }
 
     fn delete(&self, path: &str) -> VfsResult<()> {
@@ -191,7 +304,7 @@ impl Vfs for GraftVfs {
                     // retrieve a reference to the reserved lock for the volume
                     let mut locks = self.locks.lock();
                     let reserved_lock = locks
-                        .get(&vol_file.tag)
+                        .get(&vol_file.lock_key)
                         .expect("reserved lock missing from lock manager");
 
                     // clean up the lock if this was the last reference
@@ -199,7 +312,7 @@ impl Vfs for GraftVfs {
                     // preventing any concurrent opens from incrementing the
                     // reference count
                     if Arc::strong_count(reserved_lock) == 1 {
-                        locks.remove(&vol_file.tag);
+                        locks.remove(&vol_file.lock_key);
                     }
 
                     Ok(())
@@ -215,7 +328,8 @@ impl Vfs for GraftVfs {
     ) -> Result<Option<String>, PragmaErr> {
         tracing::trace!("pragma: file={handle:?}, pragma={pragma:?}");
         if let FileHandle::VolFile(file) = handle {
-            match GraftPragma::try_from(&pragma)?.eval(&self.runtime, file) {
+            let runtime = file.runtime().clone();
+            match GraftPragma::try_from(&pragma)?.eval(&runtime, file) {
                 Ok(val) => Ok(val),
                 Err(err) => Err(PragmaErr::Fail(err.sqlite_err(), Some(format!("{err}")))),
             }

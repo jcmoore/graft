@@ -65,6 +65,7 @@ impl Debug for VolFileState {
 pub struct VolFile {
     runtime: Runtime,
     pub tag: String,
+    pub lock_key: String,
     pub vid: VolumeId,
     opts: OpenOpts,
 
@@ -83,9 +84,10 @@ impl Debug for VolFile {
 }
 
 impl VolFile {
-    pub fn new(
+    pub fn new_with_lock_key(
         runtime: Runtime,
         tag: String,
+        lock_key: String,
         vid: VolumeId,
         opts: OpenOpts,
         reserved: Arc<Mutex<()>>,
@@ -93,11 +95,26 @@ impl VolFile {
         Self {
             runtime,
             tag,
+            lock_key,
             vid,
             opts,
             reserved,
             state: VolFileState::Idle,
         }
+    }
+
+    pub fn new(
+        runtime: Runtime,
+        tag: String,
+        vid: VolumeId,
+        opts: OpenOpts,
+        reserved: Arc<Mutex<()>>,
+    ) -> Self {
+        Self::new_with_lock_key(runtime, tag.clone(), tag, vid, opts, reserved)
+    }
+
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
     }
 
     pub fn snapshot_or_latest(&self) -> Result<Snapshot, ErrCtx> {

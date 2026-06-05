@@ -119,7 +119,20 @@ pub enum RemoteConfig {
     /// Can load most config and secrets from standard AWS environment variables
     S3Compatible {
         bucket: String,
+        #[serde(default)]
         prefix: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        access_key_id: Option<String>,
+        #[serde(default)]
+        secret_access_key: Option<String>,
+        #[serde(default)]
+        session_token: Option<String>,
+        #[serde(default)]
+        disable_config_load: bool,
     },
 }
 
@@ -139,13 +152,38 @@ impl Remote {
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
             RemoteConfig::Fs { root } => Operator::new(Fs::default().root(&root))?.finish(),
-            RemoteConfig::S3Compatible { bucket, prefix } => {
+            RemoteConfig::S3Compatible {
+                bucket,
+                prefix,
+                endpoint,
+                region,
+                access_key_id,
+                secret_access_key,
+                session_token,
+                disable_config_load,
+            } => {
                 let mut builder = S3::default().bucket(&bucket);
                 if let Some(prefix) = prefix {
                     builder = builder.root(&prefix);
                 }
-                if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
+                if let Some(endpoint) = endpoint.or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
+                {
                     builder = builder.endpoint(&endpoint);
+                }
+                if let Some(region) = region {
+                    builder = builder.region(&region);
+                }
+                if let Some(access_key_id) = access_key_id {
+                    builder = builder.access_key_id(&access_key_id);
+                }
+                if let Some(secret_access_key) = secret_access_key {
+                    builder = builder.secret_access_key(&secret_access_key);
+                }
+                if let Some(session_token) = session_token {
+                    builder = builder.session_token(&session_token);
+                }
+                if disable_config_load {
+                    builder = builder.disable_config_load();
                 }
                 let client_builder = reqwest::ClientBuilder::new()
                     // use http1 to maximize throughput

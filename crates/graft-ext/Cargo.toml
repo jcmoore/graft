@@ -19,6 +19,7 @@ config = { workspace = true, features = ["toml"] }
 platform-dirs = { workspace = true }
 precept = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 sqlite-plugin = { workspace = true, default-features = false }
 tracing = { workspace = true }
 
