@@ -1023,6 +1023,7 @@ dependencies = [
  "range-set-blaze",
  "reqwest",
  "serde",
+ "serde_json",
  "splinter-rs",
  "static_assertions",
  "tempfile",

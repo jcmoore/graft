@@ -1,6 +1,20 @@
+use std::{
+    ffi::CString,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use graft::core::{LogId, PageCount};
+use graft_sqlite::vfs::{GraftRuntimeRegistry, GraftVfs};
 use graft_test::GraftTestRuntime;
 use rusqlite::Connection;
+use sqlite_plugin::vfs::{RegisterOpts, register_static};
+
+static TOKEN_VFS_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn unique_token_vfs_name() -> CString {
+    let id = TOKEN_VFS_COUNTER.fetch_add(1, Ordering::Relaxed);
+    CString::new(format!("graft_token_test_{id}")).unwrap()
+}
 
 #[test]
 fn test_sync_and_reset() {
@@ -68,6 +82,102 @@ fn test_sync_and_reset() {
     // shutdown everything
     runtime1.shutdown().unwrap();
     runtime2.shutdown().unwrap();
+}
+
+#[test]
+fn test_token_registry_routes_same_database_name_to_different_runtimes() {
+    graft_test::ensure_test_env();
+
+    let runtime_a = GraftTestRuntime::with_memory_remote();
+    let runtime_b = GraftTestRuntime::with_memory_remote();
+    let registry = GraftRuntimeRegistry::default();
+    registry.insert("a".to_string(), std::ops::Deref::deref(&runtime_a).clone());
+    registry.insert("b".to_string(), std::ops::Deref::deref(&runtime_b).clone());
+
+    let vfs_name = unique_token_vfs_name();
+    register_static(
+        vfs_name.clone(),
+        GraftVfs::new_with_token_registry(None, registry),
+        RegisterOpts { make_default: false },
+    )
+    .expect("failed to register token-aware vfs");
+    let vfs_name = vfs_name.to_str().unwrap();
+
+    let sqlite_a = Connection::open(format!("file:shared?vfs={vfs_name}&token=a")).unwrap();
+    let sqlite_b = Connection::open(format!("file:shared?vfs={vfs_name}&token=b")).unwrap();
+
+    sqlite_a
+        .execute_batch(
+            r#"
+            CREATE TABLE marker (value TEXT NOT NULL);
+            INSERT INTO marker VALUES ('runtime-a');
+            "#,
+        )
+        .unwrap();
+    sqlite_b
+        .execute_batch(
+            r#"
+            CREATE TABLE marker (value TEXT NOT NULL);
+            INSERT INTO marker VALUES ('runtime-b');
+            "#,
+        )
+        .unwrap();
+
+    let value_a: String = sqlite_a
+        .query_row("SELECT value FROM marker", [], |row| row.get(0))
+        .unwrap();
+    let value_b: String = sqlite_b
+        .query_row("SELECT value FROM marker", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value_a, "runtime-a");
+    assert_eq!(value_b, "runtime-b");
+
+    let sqlite_a_again = Connection::open(format!("file:shared?vfs={vfs_name}&token=a")).unwrap();
+    let value_a_again: String = sqlite_a_again
+        .query_row("SELECT value FROM marker", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value_a_again, "runtime-a");
+
+    assert!(runtime_a.tag_get("shared").unwrap().is_some());
+    assert!(runtime_b.tag_get("shared").unwrap().is_some());
+
+    drop(sqlite_a_again);
+    drop(sqlite_a);
+    drop(sqlite_b);
+    runtime_a.shutdown().unwrap();
+    runtime_b.shutdown().unwrap();
+}
+
+#[test]
+fn test_token_registry_rejects_missing_and_unknown_tokens() {
+    graft_test::ensure_test_env();
+
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let registry = GraftRuntimeRegistry::default();
+    registry.insert(
+        "known".to_string(),
+        std::ops::Deref::deref(&runtime).clone(),
+    );
+
+    let vfs_name = unique_token_vfs_name();
+    register_static(
+        vfs_name.clone(),
+        GraftVfs::new_with_token_registry(None, registry),
+        RegisterOpts { make_default: false },
+    )
+    .expect("failed to register token-aware vfs");
+    let vfs_name = vfs_name.to_str().unwrap();
+
+    assert!(Connection::open(format!("file:missing-token?vfs={vfs_name}")).is_err());
+    assert!(Connection::open(format!("file:unknown-token?vfs={vfs_name}&token=unknown")).is_err());
+
+    let sqlite = Connection::open(format!("file:known-token?vfs={vfs_name}&token=known")).unwrap();
+    sqlite
+        .execute("CREATE TABLE t (value INTEGER)", [])
+        .unwrap();
+
+    drop(sqlite);
+    runtime.shutdown().unwrap();
 }
 
 #[test]
